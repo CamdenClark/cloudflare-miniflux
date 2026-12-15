@@ -1,0 +1,206 @@
+// Route and query cases adapted from Miniflux 2.3.6 internal/ui/routes_test.go
+// and internal/template/functions_test.go (The Miniflux Authors, Apache-2.0).
+import assert from 'node:assert/strict';
+import test, { type TestContext } from 'node:test';
+import { testDB } from '../../tests/db';
+import type { Env, User } from '../types';
+import { web } from './index';
+import { render } from './render';
+
+const origin = 'https://reader.example';
+async function fixture(t: TestContext) {
+  const db = await testDB(t);
+  await db.batch([
+    db.prepare(
+      "INSERT INTO users(username,password_hash,is_admin,entries_per_page) VALUES('reader','',1,1),('other','',0,1)",
+    ),
+    db.prepare(
+      "INSERT INTO categories(user_id,title,hide_globally) VALUES(1,'News',0),(1,'Quiet',1),(2,'Private',0)",
+    ),
+    db.prepare(
+      "INSERT INTO feeds(user_id,category_id,title,feed_url) VALUES(1,1,'Example','https://example.org/rss'),(1,2,'Quiet','https://example.org/quiet'),(2,3,'Other','https://example.org/private')",
+    ),
+    db.prepare(`INSERT INTO entries(user_id,feed_id,hash,title,content,url,tags) VALUES
+      (1,1,'a','AI <one>','<p>Article body</p><script>bad()</script>','https://example.org/a','["Science"]'),
+      (1,1,'b','AI two','','javascript:alert(1)','[]'),(1,2,'c','Hidden','','','[]'),(2,3,'d','Private','','','[]')`),
+  ]);
+  const user = (await db.prepare('SELECT * FROM users WHERE id=1').first<User>())!;
+  const get = (path: string, as: User | null = user, init?: RequestInit) =>
+    web(new Request(origin + path, init), { DB: db } as Env, {} as ExecutionContext, as);
+  const post = (path: string, data: Record<string, string> = {}) =>
+    get(path, user, { method: 'POST', headers: { origin }, body: new URLSearchParams(data) });
+  return { db, user, get, post };
+}
+
+test('login and static assets are public, reader and admin actions require permission', async (t) => {
+  const { get, user } = await fixture(t);
+  for (const path of [
+    '/',
+    '/login',
+    '/offline',
+    '/manifest.json',
+    '/favicon.ico',
+    '/robots.txt',
+    '/stylesheets/checksum/light_serif.css',
+    '/js/checksum/app.js',
+    '/icon/checksum/icon-120.png',
+  ])
+    assert.equal((await get(path, null)).status, 200, path);
+  assert.equal((await get('/unread', null)).headers.get('location'), '/login?redirect_url=%2Funread');
+  assert.equal((await get('/users', { ...user, is_admin: false })).status, 403);
+  assert.equal(
+    (await get('/user/save', { ...user, is_admin: false }, { method: 'POST', headers: { origin } })).status,
+    403,
+  );
+  assert.equal(
+    (
+      await get('/mark-all-as-read', user, {
+        method: 'POST',
+        headers: { origin: 'https://elsewhere.example' },
+      })
+    ).status,
+    403,
+  );
+});
+
+test('pagination preserves filters, omits defaults and escapes user data', async (t) => {
+  const { get } = await fixture(t);
+  const html = await (await get('/search?q=ai&unread=1')).text();
+  assert.match(html, /AI &lt;one&gt;/);
+  assert.match(html, /href="\/search\?offset=1&amp;q=ai&amp;unread=1"/);
+  assert.match(html, /href="\/search\/entry\/1\?q=ai&amp;unread=1"/);
+  assert.doesNotMatch(await (await get('/unread?offset=1')).text(), /javascript:alert|offset=0/);
+  const body = render('search', {
+    searchQuery: 'ai',
+    entries: [{}],
+    pagination: { Route: '/search', ShowNext: true, NextOffset: 20, SearchQuery: 'ai', UnreadOnly: true },
+  });
+  assert.match(body, /offset=20&amp;q=ai&amp;unread=1/);
+});
+
+test('reading, navigation, share and bulk status respect ownership and global visibility', async (t) => {
+  const { get, post, db, user } = await fixture(t);
+  const html = await (await get('/unread/entry/1')).text();
+  assert.match(html, /href="\/unread\/entry\/2"/);
+  assert.match(html, /<p>Article body<\/p>/);
+  assert.doesNotMatch(html, /bad\(\)/);
+  assert.equal((await get('/unread/entry/4')).status, 404);
+  assert.equal(await db.prepare('SELECT status FROM entries WHERE id=1').first('status'), 'read');
+  const res = await get('/entry/status', user, {
+    method: 'POST',
+    headers: { origin },
+    body: JSON.stringify({ entry_ids: [1, 2, 3, 4], status: 'read' }),
+  });
+  assert.equal(await res.json(), 1);
+  assert.equal(await db.prepare('SELECT status FROM entries WHERE id=4').first('status'), 'unread');
+  assert.ok((await post('/entry/star/1')).ok);
+  assert.match(await (await get('/starred')).text(), /AI &lt;one&gt;/);
+  assert.equal((await post('/entry/share/1')).status, 303);
+  const code = await db.prepare('SELECT share_code FROM entries WHERE id=1').first<string>('share_code');
+  const shared = await (await get('/share/' + code, null)).text();
+  assert.match(shared, /Article body/);
+  assert.doesNotMatch(shared, /header-menu|data-star-url/);
+  assert.ok((await post('/entry/unshare/1')).ok);
+  assert.equal((await get('/share/' + code, null)).status, 404);
+});
+
+test('management pages and forms read and update real records', async (t) => {
+  const { get, post, db } = await fixture(t);
+  for (const path of [
+    '/categories',
+    '/category/create',
+    '/category/1/edit',
+    '/category/1/feeds',
+    '/category/1/entries',
+    '/category/1/entries/starred',
+    '/feed/1/edit',
+    '/feed/1/entries/all',
+    '/tags/Science/entries/all',
+    '/feeds',
+    '/subscribe',
+    '/import',
+    '/history',
+    '/shares',
+    '/settings',
+    '/authentication',
+    '/sessions',
+    '/keys',
+    '/keys/create',
+    '/about',
+    '/integrations',
+    '/users',
+    '/user/create',
+    '/users/2/edit',
+  ]) {
+    const res = await get(path);
+    assert.equal(res.status, 200, path);
+    const body = await res.text();
+    assert.match(body, /<main id="main">\s*<[^>]+>/, path);
+    assert.doesNotMatch(body, /\{\{|undefined|\[object Object\]/, path);
+  }
+  assert.equal(
+    (
+      await post('/settings', {
+        theme: 'dark_sans_serif',
+        mark_read_behavior: 'on-player-completion',
+        entries_per_page: '17',
+        is_admin: '0',
+      })
+    ).status,
+    303,
+  );
+  const saved = await db
+    .prepare(
+      'SELECT theme,entries_per_page,mark_read_on_view,mark_read_on_media_player_completion,is_admin FROM users WHERE id=1',
+    )
+    .first();
+  assert.deepEqual(saved, {
+    theme: 'dark_sans_serif',
+    entries_per_page: 17,
+    mark_read_on_view: 0,
+    mark_read_on_media_player_completion: 1,
+    is_admin: 1,
+  });
+  assert.equal((await post('/category/save', { title: 'Technology' })).status, 303);
+  assert.match(await (await get('/subscribe')).text(), />Technology<\/option>/);
+  assert.equal((await post('/users/2/update', { username: 'updated', is_admin: '1' })).status, 303);
+  assert.equal(
+    await db.prepare('SELECT is_admin FROM users WHERE username=?').bind('updated').first('is_admin'),
+    1,
+  );
+  assert.equal((await post('/keys/save', { description: 'Tablet' })).status, 200);
+  assert.match(await (await get('/keys')).text(), /Tablet/);
+});
+
+test('subscription discovery, feed creation, forced refresh, export and removal', async (t) => {
+  const { get, post } = await fixture(t);
+  const site = 'https://news.example.org/';
+  const validators: (string | null)[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (String(url) === site)
+      return new Response(
+        '<link rel="alternate" type="application/rss+xml" title="News" href="/rss"><link rel="alternate" type="application/atom+xml" title="Photos" href="/atom">',
+      );
+    if (String(url) === site + 'rss') {
+      validators.push(new Headers(init.headers).get('if-none-match'));
+      return new Response(
+        `<rss version="2.0"><channel><title>News</title><link>${site}</link><item><title>Local news</title><link>${site}article</link></item></channel></rss>`,
+        { headers: { etag: '"first"' } },
+      );
+    }
+    return new Response(null, { status: 404 });
+  });
+  const choose = await (await post('/subscribe', { url: site, category_id: '1' })).text();
+  assert.match(choose, /action="\/subscriptions"/);
+  assert.match(choose, /value="https:\/\/news.example.org\/rss"/);
+  const result = await post('/subscriptions', { url: site + 'rss', category_id: '1' });
+  assert.equal(result.headers.get('location'), '/feed/4/entries');
+  validators.length = 0;
+  assert.equal((await post('/feed/4/refresh?forceRefresh=false')).status, 303);
+  assert.equal((await post('/feed/4/refresh?forceRefresh=true')).status, 303);
+  assert.deepEqual(validators, ['"first"', null]);
+  assert.match(await (await get('/feed/4/entries')).text(), /Local news/);
+  assert.match(await (await get('/export')).text(), /news.example.org\/rss/);
+  assert.equal((await post('/feed/4/remove')).status, 303);
+  assert.equal((await get('/feed/4/edit')).status, 404);
+});

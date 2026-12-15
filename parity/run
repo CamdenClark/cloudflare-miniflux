@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Run Miniflux's HTTP integration tests against a disposable local Worker."""
+
+import argparse
+import collections
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+MODULE = 'miniflux.app/v2@v2.3.6'
+CHECKSUM = 'h1:OxSSQf5GCG+HrmJ5s/rMYlXw9baoA/YJRkjIb1SND2k='
+ROOT = Path(__file__).resolve().parent.parent
+FIXTURES = Path('internal/http/server/servertest')
+SUITES = {'api': 86, 'fever': 22, 'googlereader': 34}
+
+
+def stage(work):
+    (work / 'go.mod').write_text('module miniflux.app/v2\n\ngo 1.26.0\n')
+    download = subprocess.run(['go', 'mod', 'download', '-json', MODULE], cwd=work, stdout=subprocess.PIPE)
+    if download.returncode:
+        raise SystemExit(download.stdout.decode() or 'Unable to download Miniflux with Go 1.26')
+    info = json.loads(download.stdout)
+    if info['Sum'] != CHECKSUM:
+        raise SystemExit('Unexpected upstream module checksum')
+    src = Path(info['Dir'])
+    shutil.copytree(src / 'client', work / 'client')
+    (work / FIXTURES).mkdir(parents=True)
+    for name in ['fixture.go', 'http.go']:
+        shutil.copy(src / FIXTURES / name, work / FIXTURES)
+    shutil.copy(ROOT / 'parity/server.go', work / FIXTURES)
+    # The import-entry test uses just this constant from the database model.
+    entry = (src / 'internal/model/entry.go').read_text()
+    status = re.search(r'EntryStatusUnread\s+= "unread"', entry).group()
+    (work / 'internal/model').mkdir()
+    (work / 'internal/model/status.go').write_text(f'package model\nconst {status}\n')
+
+    api = src / 'internal/api'
+    tests = work / 'internal/api'
+    tests.mkdir()
+    for path in api.glob('*_integration_test.go'):
+        if path.name != 'entry_query_integration_test.go':
+            shutil.copy(path, tests)
+    helper = (api / 'integration_server_test.go').read_text()
+    helper = helper.replace('"miniflux.app/v2/internal/model"', '"os"')
+    helper = helper[:helper.index('const (')] + '''var (
+    adminUsername = os.Getenv("ADMIN_USERNAME")
+    adminPassword = os.Getenv("ADMIN_PASSWORD")
+)
+const (\n''' + helper[helper.index('\t// regularUserPassword'):]
+    helper = helper[:helper.index('func TestMain')] + helper[helper.index('func randomUsername'):]
+    (tests / 'integration_server_test.go').write_text(helper)
+
+    # The Google Reader test uses the configured public origin to validate icon URLs.
+    (work / 'internal/config').mkdir()
+    (work / 'internal/config/config.go').write_text('''package config
+import "os"
+type options struct{}
+var Opts options
+func (options) BaseURL() string { return os.Getenv("WORKER_URL") }
+''')
+    for suite in ('fever', 'googlereader'):
+        source = src / 'internal' / suite
+        tests = work / 'internal' / suite
+        tests.mkdir()
+        for path in source.glob('*_integration_test.go'):
+            shutil.copy(path, tests)
+        shutil.copy(source / 'integration_client_test.go', tests)
+        helper = (source / 'integration_server_test.go').read_text()
+        helper = helper.replace('"miniflux.app/v2/internal/crypto"', '')
+        helper = helper[:helper.index('func TestMain')] + helper[helper.index('// testUser is'):]
+        start = helper.index('\tintegration, err := server.Store.Integration')
+        end = helper.index('\n}', start)
+        configure = f'server.Configure(t, userID, testUserPassword, "{suite}", enabled, password)'
+        if suite == 'fever':
+            configure = f'return feverAPIKey({configure}, password)'
+        (tests / 'integration_server_test.go').write_text(helper[:start] + configure + helper[end:])
+
+
+def run(work, pattern):
+    command = ['go', 'test', '-json', '-count=1', '-p=1', '-parallel=1', '-run', pattern]
+    command.extend(f'./internal/{suite}' for suite in SUITES)
+    results = {suite: collections.Counter() for suite in SUITES}
+    with subprocess.Popen(command, cwd=work, stdout=subprocess.PIPE, text=True) as proc:
+        for line in proc.stdout:
+            event = json.loads(line)
+            name = event.get('Test', '')
+            action = event['Action']
+            if action in ('output', 'build-output'):
+                output = event['Output']
+                if not output.startswith(('=== ', '--- ', '    --- PASS', 'PASS\n', 'ok  \t')):
+                    print(output, end='', flush=True)
+            if name and '/' not in name and action in ('pass', 'fail', 'skip'):
+                suite = event['Package'].split('/')[-1]
+                results[suite][action] += 1
+                print(action.upper(), suite, name, flush=True)
+    invalid = not any(results.values())
+    for suite, totals in results.items():
+        missing = SUITES[suite] - sum(totals.values())
+        print(f"{suite}: {totals['pass']} passed, {totals['fail']} failed, {totals['skip']} skipped; "
+              f"{missing} of {SUITES[suite]} not run.")
+        invalid |= bool(totals['skip'] or (not pattern and missing))
+    print('Excluded: 8 PostgreSQL API query tests. '
+          'No UI, background jobs or unit tests. See parity/README.md.')
+    return proc.returncode or int(invalid)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--run', default='', help='Go test name regex')
+    parser.add_argument('--port', type=int, default=8787)
+    args = parser.parse_args()
+    if not shutil.which('go'):
+        parser.error('install Go 1.26 or Go 1.21+ with automatic toolchain downloads')
+    if not 1 <= args.port <= 65535:
+        parser.error('invalid port')
+    os.environ['WORKER_URL'] = f'http://localhost:{args.port}'
+    os.environ['GOWORK'] = 'off'
+    defaults = {'ADMIN_USERNAME': 'admin', 'ADMIN_PASSWORD': 'testpassword'}
+    dev = ROOT / '.dev.vars'
+    if dev.exists():
+        for line in dev.read_text().splitlines():
+            key, _, value = line.partition('=')
+            if key.strip() in defaults:
+                defaults[key.strip()] = value.strip().strip('"\'')
+    for key, value in defaults.items():
+        os.environ.setdefault(key, value)
+    print(f"{MODULE} → {os.environ['WORKER_URL']} (disposable data only)", flush=True)
+    with tempfile.TemporaryDirectory(prefix='miniflux-parity-') as directory:
+        work = Path(directory)
+        stage(work)
+        return run(work, args.run)
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
