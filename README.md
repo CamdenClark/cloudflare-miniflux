@@ -29,7 +29,9 @@ For all **142 upstream HTTP tests**, follow [the parity instructions](parity/REA
 
 ## Deploy to your account
 
-1. Authenticate Wrangler and run `npx wrangler d1 create miniflux`. Replace the zero database ID in `wrangler.jsonc` with the returned ID. Keep the binding `DB`.
+`wrangler.jsonc` targets the existing `camdenclark` deployment. Wrangler preserves dashboard variables on redeploy. For an upgrade, confirm the account with `npx wrangler whoami`, apply migrations and deploy without repeating admin setup.
+
+1. For a new deployment, authenticate Wrangler and change `account_id` in `wrangler.jsonc` to your account ID **before running any remote commands**. Run `npx wrangler d1 create miniflux` and replace `database_id` with the returned ID. Keep the binding `DB`.
 2. Run `npx wrangler d1 migrations apply miniflux --remote`. Back up any existing database before upgrading. This schema starts a new reader, not a PostgreSQL data migration.
 3. Run `npm run deploy`. Wrangler registers `RefreshWorkflow` and both cron triggers. Set `ADMIN_USERNAME` and `ADMIN_PASSWORD` using `npx wrangler secret put ADMIN_USERNAME` and `npx wrangler secret put ADMIN_PASSWORD`. No account can sign in to a fresh database until both are set.
 4. Check `/healthcheck` and sign in over HTTPS. Delete both bootstrap secrets with `npx wrangler secret delete` after confirming access. Protect login endpoints with rate limits and restrict access to D1: feed credentials and cookies must be retrievable to poll authenticated sources. Don't log URLs containing Fever keys.

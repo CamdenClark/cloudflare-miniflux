@@ -1,11 +1,13 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "cloudflare-miniflux",
+  "account_id": "62025cd9ce8dabd2cb6651b6e058d41a",
+  "keep_vars": true,
   "main": "src/index.ts",
   "compatibility_date": "2026-12-01",
   "compatibility_flags": ["nodejs_compat"],
   "d1_databases": [
-    { "binding": "DB", "database_name": "miniflux", "database_id": "00000000-0000-0000-0000-000000000000" }
+    { "binding": "DB", "database_name": "miniflux", "database_id": "f8f3af81-e1fb-43d9-879b-19da8593c23b" }
   ],
   "workflows": [
     { "binding": "REFRESH", "name": "miniflux-refresh", "class_name": "RefreshWorkflow" }
