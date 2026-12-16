@@ -128,14 +128,14 @@ export async function web(
       user = { ...user, mark_read_on_view: 0 };
   }
   const account = user;
-  const page: Page = async (view, data = {}, code) =>
+  const page: Page = async (view, { navigation, ...data } = {}, code) =>
     html(
       view,
       {
         origin: url.origin,
         menu: 'settings',
         user: model(account),
-        ...(await nav(env.DB, account.id)),
+        ...(navigation ?? (await nav(env.DB, account.id).first())),
         ...data,
       },
       code,

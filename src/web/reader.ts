@@ -23,15 +23,14 @@ function entryModel(row: Row) {
   } as Row;
 }
 
-export async function nav(db: D1Database, id: number) {
+export function nav(db: D1Database, id: number) {
   return db
     .prepare(
       `SELECT (SELECT count(*) ${joins} WHERE e.user_id=?1 AND e.status='unread' AND ${visible}) AS countUnread,
     (SELECT count(*) FROM feeds WHERE user_id=?1 AND parsing_error_count>0) AS countErrorFeeds,
     (SELECT json_extract(settings,'$.webhook_enabled') FROM integrations WHERE user_id=?1) AS hasSaveEntry`,
     )
-    .bind(id)
-    .first();
+    .bind(id);
 }
 export async function status(db: D1Database, user: User, body: Row) {
   const { entry_ids: ids, status } = body;
@@ -57,22 +56,14 @@ export async function status(db: D1Database, user: User, body: Row) {
   return Response.json(count.results[0].n);
 }
 
-async function article(db: D1Database, filter: string, ...args: unknown[]) {
-  const row = await db
-    .prepare(
-      `SELECT ${columns},e.content,e.author,e.tags,e.user_id ${joins} WHERE e.status<>'removed' AND ${filter}`,
-    )
-    .bind(...args)
-    .first<Row>();
-  if (!row) return null;
+const article = `SELECT ${columns},e.content,e.author,e.tags,e.user_id ${joins} WHERE e.status<>'removed'`;
+const enclosures = 'SELECT * FROM enclosures WHERE entry_id=? AND user_id=? ORDER BY id';
+
+function articleModel(row: Row, media: Row[]) {
   const entry = entryModel(row);
   entry.Content = sanitize(row.content, row.url || row.site_url);
   entry.Tags = JSON.parse(row.tags);
-  const media = await db
-    .prepare('SELECT * FROM enclosures WHERE entry_id=? AND user_id=? ORDER BY id')
-    .bind(row.id, row.user_id)
-    .all<Row>();
-  entry.Enclosures = media.results.map((m) => ({
+  entry.Enclosures = media.map((m) => ({
     ...model(m),
     IsAudio: m.mime_type.startsWith('audio/'),
     IsVideo: m.mime_type.startsWith('video/'),
@@ -84,8 +75,11 @@ async function article(db: D1Database, filter: string, ...args: unknown[]) {
   });
   return entry;
 }
-export function shared(db: D1Database, code: string) {
-  return article(db, "e.share_code=? AND e.share_code<>''", code);
+export async function shared(db: D1Database, code: string) {
+  const row = await db.prepare(`${article} AND e.share_code=? AND e.share_code<>''`).bind(code).first<Row>();
+  if (!row) return null;
+  const media = await db.prepare(enclosures).bind(row.id, row.user_id).all<Row>();
+  return articleModel(row, media.results);
 }
 
 export type Page = (view: View, data?: Row, status?: number) => Promise<Response>;
@@ -134,6 +128,7 @@ export async function read(db: D1Database, user: User, url: URL, page: Page) {
       args.push(word);
     }
   }
+  let scope: D1PreparedStatement | undefined;
   if (scoped) {
     if (kind === 'tags') {
       try {
@@ -146,19 +141,26 @@ export async function read(db: D1Database, user: User, url: URL, page: Page) {
     } else {
       if (!/^\d+$/.test(scoped[3])) return missing();
       const isFeed = kind === 'feed';
-      const target = await db
+      scope = db
         .prepare(
           isFeed
             ? 'SELECT f.*,c.title AS category_title FROM feeds f JOIN categories c ON c.id=f.category_id WHERE f.user_id=? AND f.id=?'
             : 'SELECT * FROM categories WHERE user_id=? AND id=?',
         )
-        .bind(user.id, scoped[3])
-        .first<Row>();
-      if (!target) return missing();
-      data[kind] = isFeed ? feedModel(target) : model(target);
+        .bind(user.id, scoped[3]);
       filters.push(isFeed ? 'f.id=?' : 'c.id=?');
-      args.push(target.id);
+      args.push(scoped[3]);
     }
+  }
+  async function load(statements: D1PreparedStatement[]) {
+    if (scope) statements.push(scope);
+    const results = await db.batch<Row>(statements);
+    if (scope) {
+      const target = results.pop()!.results[0];
+      if (!target) return null;
+      data[kind] = kind === 'feed' ? feedModel(target) : model(target);
+    }
+    return results;
   }
   const direction = user.entry_sorting_direction === 'desc' ? 'DESC' : 'ASC';
   const field = user.entry_sorting_order === 'created_at' ? 'created_at' : 'published_at';
@@ -168,23 +170,25 @@ export async function read(db: D1Database, user: User, url: URL, page: Page) {
       : `${mode === 'all' ? "(e.status='read')," : ''}e.${field} ${direction},e.id ${direction}`;
   const where = filters.join(' AND ');
   if (id) {
-    const entry = await article(db, 'e.user_id=? AND e.id=?', user.id, id);
-    if (!entry) return missing();
-    const near = await db
-      .prepare(
-        `SELECT * FROM (SELECT e.id,lag(e.id) OVER w AS prev,lead(e.id) OVER w AS next ${joins}
-      WHERE e.user_id=? AND (e.id=? OR (${where})) WINDOW w AS (ORDER BY ${order})) WHERE id=?`,
-      )
-      .bind(user.id, id, ...args, id)
-      .first<Row>();
+    // Resolve neighbors before marking read, which can change the entry's position.
+    const results = await load([
+      db.prepare(`${article} AND e.user_id=? AND e.id=?`).bind(user.id, id),
+      db.prepare(enclosures).bind(id, user.id),
+      db.prepare(
+        `SELECT n.prev,n.next,p.title AS prevTitle,s.title AS nextTitle FROM (
+          SELECT e.id,lag(e.id) OVER w AS prev,lead(e.id) OVER w AS next ${joins}
+          WHERE e.user_id=? AND (e.id=? OR (${where})) WINDOW w AS (ORDER BY ${order})
+        ) n LEFT JOIN entries p ON p.id=n.prev AND p.user_id=?1
+        LEFT JOIN entries s ON s.id=n.next AND s.user_id=?1 WHERE n.id=?`,
+      ).bind(user.id, id, ...args, id),
+    ]);
+    if (!results || !results[0].results.length) return missing();
+    const [rows, media, neighbors] = results;
+    const entry = articleModel(rows.results[0], media.results);
+    const near = neighbors.results[0];
     for (const side of ['prev', 'next'])
       if (near?.[side]) {
-        data[side + 'Entry'] = model(
-          (await db
-            .prepare('SELECT title FROM entries WHERE id=? AND user_id=?')
-            .bind(near[side], user.id)
-            .first<Row>()) ?? {},
-        );
+        data[side + 'Entry'] = { Title: near[side + 'Title'] };
         data[side + 'EntryRoute'] = path.replace(/\d+$/, String(near[side]));
       }
     // Only same-origin navigations (or direct visits) can trigger a read-on-view update.
@@ -193,7 +197,12 @@ export async function read(db: D1Database, user: User, url: URL, page: Page) {
       user.mark_read_on_view &&
       !(user.mark_read_on_media_player_completion && entry.Enclosures.FindMediaPlayerEnclosure)
     ) {
-      await status(db, user, { entry_ids: [entry.ID], status: 'read' });
+      const [, navigation] = await db.batch<Row>([
+        db.prepare("UPDATE entries SET status='read',changed_at=? WHERE user_id=? AND id=? AND status='unread'")
+          .bind(new Date().toISOString(), user.id, entry.ID),
+        nav(db, user.id),
+      ]);
+      data.navigation = navigation.results[0];
       entry.Status = 'read';
     }
     if (user.always_open_external_links && /^https?:\/\//i.test(entry.URL) && URL.canParse(entry.URL))
@@ -203,13 +212,17 @@ export async function read(db: D1Database, user: User, url: URL, page: Page) {
   const limit = user.entries_per_page;
   const offset = Math.max(0, Number.parseInt(url.searchParams.get('offset') || '0') || 0);
   const base = `${joins} WHERE e.user_id=? AND ${where}`;
-  const [count, entries] = await db.batch<Row>([
-    db.prepare(`SELECT count(*) AS total ${base}`).bind(user.id, ...args),
+  const results = await load([
+    nav(db, user.id),
     db
       .prepare(`SELECT ${columns} ${base} ORDER BY ${order} LIMIT ? OFFSET ?`)
       .bind(user.id, ...args, limit, offset),
+    ...(kind === 'unread' ? [] : [db.prepare(`SELECT count(*) AS total ${base}`).bind(user.id, ...args)]),
   ]);
-  const total = count.results[0].total;
+  if (!results) return missing();
+  const [navigation, entries, count] = results;
+  data.navigation = navigation.results[0];
+  const total = count ? count.results[0].total : data.navigation.countUnread;
   const pagination = {
     Route: path,
     SearchQuery: q,

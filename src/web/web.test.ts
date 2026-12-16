@@ -104,6 +104,39 @@ test('reading, navigation, share and bulk status respect ownership and global vi
   assert.equal((await get('/share/' + code, null)).status, 404);
 });
 
+test('feed navigation uses the original order and the badge reflects the read update', async (t) => {
+  const { db, get, user } = await fixture(t);
+  await db.prepare("INSERT INTO entries(user_id,feed_id,hash,title) VALUES(1,1,'e','Third')").run();
+  const path = '/feed/1/entry/2';
+  for (const denied of ['/feed/3/entries', '/category/3/entry/2', '/feed/3/entry/2', '/feed/1/entry/4'])
+    assert.equal((await get(denied)).status, 404, denied);
+  await get(path, user, { method: 'HEAD' });
+  await get(path, user, { headers: { 'Sec-Fetch-Site': 'cross-site' } });
+  const unread = () => db.prepare("SELECT count(*) FROM entries WHERE status='unread'").first('count(*)');
+  assert.equal(await unread(), 5);
+  const html = await (await get(path)).text();
+  assert.match(html, /href="\/feed\/1\/entry\/1" title="AI &lt;one&gt;" data-page="previous"/);
+  assert.match(html, /href="\/feed\/1\/entry\/5" title="Third" data-page="next"/);
+  assert.match(html, /class="unread-counter">2<\/span>/);
+  assert.equal(await unread(), 4);
+  assert.equal(await db.prepare('SELECT status FROM entries WHERE id=2').first('status'), 'read');
+  const list = await (await get('/feed/1/entries?offset=1')).text();
+  assert.match(list, /Third/);
+  assert.doesNotMatch(list, /AI two|Private|Hidden/);
+});
+
+test('media completion defers marking read and removed entries stay inaccessible', async (t) => {
+  const { db, get, user } = await fixture(t);
+  await db.prepare(`INSERT INTO enclosures(user_id,entry_id,url,mime_type)
+    VALUES(1,1,'https://example.org/audio','audio/mpeg')`).run();
+  await db.prepare("UPDATE entries SET status='removed' WHERE id=2").run();
+  const html = await (await get('/unread/entry/1', { ...user, mark_read_on_media_player_completion: 1 })).text();
+  assert.match(html, /class="unread-counter">1<\/span>/);
+  assert.doesNotMatch(html, /AI two/);
+  assert.equal((await get('/unread/entry/2')).status, 404);
+  assert.equal(await db.prepare('SELECT status FROM entries WHERE id=1').first('status'), 'unread');
+});
+
 test('management pages and forms read and update real records', async (t) => {
   const { get, post, db } = await fixture(t);
   for (const path of [

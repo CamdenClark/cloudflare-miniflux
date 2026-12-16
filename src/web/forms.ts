@@ -2,7 +2,7 @@ import { digest, sessionToken, verifyPassword } from '../auth';
 import { request as fetchRemote, readText } from '../feeds/http';
 import type { Env, User } from '../types';
 import { redirect, type Call } from './index';
-import { feedModel, type Page } from './reader';
+import { feedModel, nav, type Page } from './reader';
 import { homes, languages, model, type Row, type View } from './render';
 
 const readBehaviors = {
@@ -89,15 +89,18 @@ export async function forms(request: Request, env: Env, user: User, page: Page, 
     if (path === '/feeds' || category?.[2] === 'feeds') {
       const selected = category && (await categories()).find((c) => c.ID === Number(category[1]));
       if (category && !selected) return;
-      const feeds = await rows(
-        `SELECT f.*,c.title category_title,i.external_id,count(e.id) number_of_visible_entries,count(e.id) FILTER(WHERE e.status='unread') unread_count FROM feeds f JOIN categories c ON c.id=f.category_id LEFT JOIN icons i ON i.id=f.icon_id LEFT JOIN entries e ON e.feed_id=f.id AND e.status<>'removed' WHERE f.user_id=? ${category ? 'AND c.id=?' : ''} GROUP BY f.id ORDER BY f.parsing_error_count DESC,f.title COLLATE NOCASE`,
-        ...(category ? [category[1]] : []),
-      );
+      const [feeds, navigation] = await db.batch<Row>([
+        db.prepare(
+          `SELECT f.*,c.title category_title,i.external_id,count(e.id) number_of_visible_entries,count(e.id) FILTER(WHERE e.status='unread') unread_count FROM feeds f JOIN categories c ON c.id=f.category_id LEFT JOIN icons i ON i.id=f.icon_id LEFT JOIN entries e ON e.feed_id=f.id AND e.status<>'removed' WHERE f.user_id=? ${category ? 'AND c.id=?' : ''} GROUP BY f.id ORDER BY f.parsing_error_count DESC,f.title COLLATE NOCASE`,
+        ).bind(user.id, ...(category ? [category[1]] : [])),
+        nav(db, user.id),
+      ]);
       return page(category ? 'category_feeds' : 'feeds', {
         menu: category ? 'categories' : 'feeds',
         category: selected,
-        feeds: feeds.map(feedModel),
-        total: feeds.length,
+        navigation: navigation.results[0],
+        feeds: feeds.results.map(feedModel),
+        total: feeds.results.length,
       });
     }
     if (path === '/category/create') return page('create_category', { menu: 'categories' });
