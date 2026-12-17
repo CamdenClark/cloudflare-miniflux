@@ -304,7 +304,7 @@ export function render(view: View, data: Row = {}) {
     language: user?.Language || 'en_US',
     theme: user?.Theme || 'system_serif',
     theme_checksum: version,
-    app_js_checksum: version,
+    app_js_checksum: version + '-status1',
     sw_js_checksum: version,
     version,
     ...data,

@@ -81,6 +81,11 @@ test('pagination preserves filters, omits defaults and escapes user data', async
 
 test('reading, navigation, share and bulk status respect ownership and global visibility', async (t) => {
   const { get, post, db, user } = await fixture(t);
+  const hidden = await (await get('/feed/2/entries')).text();
+  assert.match(hidden, /data-toggle-status="true" data-hidden-globally/);
+  assert.match(hidden, /class="scope-unread">1</);
+  assert.match(hidden, /class="unread-counter">2</);
+  assert.doesNotMatch(await (await get('/feed/1/entries/all')).text(), /data-hidden-globally|scope-unread/);
   const html = await (await get('/unread/entry/1')).text();
   assert.match(html, /href="\/unread\/entry\/2"/);
   assert.match(html, /<p>Article body<\/p>/);

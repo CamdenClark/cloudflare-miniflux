@@ -6,7 +6,7 @@ const joins = `FROM entries e JOIN feeds f ON f.id=e.feed_id JOIN categories c O
 const visible = 'f.hide_globally=0 AND c.hide_globally=0';
 const columns = `e.id,e.title,e.url,e.comments_url,e.status,e.language,e.published_at,e.starred,e.share_code,e.reading_time,e.feed_id,
  f.title AS feed_title,f.language AS feed_language,f.site_url,f.no_media_player,c.title AS category_title,c.id AS category_id,
- f.icon_id,(SELECT external_id FROM icons WHERE id=f.icon_id) AS external_id`;
+ f.icon_id,(NOT (${visible})) AS hidden_globally,(SELECT external_id FROM icons WHERE id=f.icon_id) AS external_id`;
 
 export function feedModel(row: Row) {
   return {
