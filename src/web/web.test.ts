@@ -3,12 +3,13 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { testDB } from '../../tests/db';
+import { refreshFeed } from '../feeds/service';
 import type { Env, User } from '../types';
 import { web } from './index';
 import { render } from './render';
 
 const origin = 'https://reader.example';
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, AI?: Ai) {
   const db = await testDB(t);
   await db.batch([
     db.prepare(
@@ -26,7 +27,7 @@ async function fixture(t: TestContext) {
   ]);
   const user = (await db.prepare('SELECT * FROM users WHERE id=1').first<User>())!;
   const get = (path: string, as: User | null = user, init?: RequestInit) =>
-    web(new Request(origin + path, init), { DB: db } as Env, {} as ExecutionContext, as);
+    web(new Request(origin + path, init), { DB: db, AI } as Env, {} as ExecutionContext, as);
   const post = (path: string, data: Record<string, string> = {}) =>
     get(path, user, { method: 'POST', headers: { origin }, body: new URLSearchParams(data) });
   return { db, user, get, post };
@@ -203,6 +204,88 @@ test('management pages and forms read and update real records', async (t) => {
   );
   assert.equal((await post('/keys/save', { description: 'Tablet' })).status, 200);
   assert.match(await (await get('/keys')).text(), /Tablet/);
+});
+
+test('public webpage opt-in, preview ownership and six-hour refresh with mocked Workers AI', async (t) => {
+  const url = 'https://journal.example/posts';
+  let html = `<title>Journal</title><a href="javascript:alert(1)">bad</a><a href="http://localhost/">private</a>
+    <a href="/story?utm_medium=rss#intro"><p>News</p><p>First &lt;story&gt;</p><p>Summary</p></a>
+    <a href="/story">duplicate</a><a href="/about">About</a>`;
+  let response = '[0,0]';
+  let calls = 0;
+  const AI = {
+    async run(_model: string, input: { messages: { content: string }[] }) {
+      calls++;
+      assert.doesNotMatch(input.messages[1].content, /private|duplicate|javascript/);
+      return calls === 1 ? { choices: [{ message: { content: response } }] } : { response };
+    },
+  } as unknown as Ai;
+  const { db, post, get, user } = await fixture(t, AI);
+  t.mock.method(globalThis, 'fetch', async (site: string) =>
+    site === url
+      ? new Response(html, { headers: { 'content-type': 'text/html' } })
+      : new Response(null, { status: 404 }),
+  );
+  const discover = async () => (await post('/subscribe', { url, category_id: '1' })).text();
+  for (const site of ['http://localhost/', 'https://journal.example/missing'])
+    assert.equal((await post('/subscribe', { url: site })).status, 400);
+  const offer = await discover();
+  assert.match(offer, /Preview with Workers AI/);
+  const token = offer.match(/name="token" value="([^"]+)"/)![1];
+  assert.equal((await post('/webpage/subscribe', { token, category_id: '1' })).status, 400);
+  assert.equal(
+    (
+      await get(
+        '/webpage/preview',
+        { ...user, id: 2 },
+        { method: 'POST', headers: { origin }, body: new URLSearchParams({ token }) },
+      )
+    ).status,
+    400,
+  );
+  assert.equal(calls, 0);
+  const preview = await post('/webpage/preview', { token });
+  assert.match(await preview.text(), /First &lt;story&gt;/);
+  assert.equal((await post('/webpage/preview', { token })).status, 400);
+  assert.equal((await post('/webpage/subscribe', { token, category_id: '3' })).status, 400);
+  const before = Date.now();
+  assert.equal(
+    (await post('/webpage/subscribe', { token, category_id: '1' })).headers.get('location'),
+    '/feed/4/entries',
+  );
+  const next = async () =>
+    Date.parse(
+      (await db.prepare('SELECT next_check_at FROM feeds WHERE id=4').first<string>('next_check_at'))!,
+    );
+  assert.ok((await next()) >= before + 21600000 && (await next()) <= Date.now() + 21600000);
+  const refresh = () => refreshFeed({ DB: db, AI }, 4, true);
+  await refresh();
+  assert.equal(calls, 1);
+  await db.prepare("UPDATE entries SET status='read',starred=1 WHERE feed_id=4").run();
+  html = '<a href="/new"><h2>Second</h2></a>' + html.replace('utm_medium=rss', 'utm_source=other');
+  response = '[0,1]';
+  for (let i = 0; i < 2; i++) {
+    await db.prepare("UPDATE feeds SET next_check_at='2000-01-01' WHERE id=4").run();
+    await Promise.all([refresh(), refresh()]);
+    assert.equal(calls, i + 2);
+    assert.ok((await next()) > Date.now() + 21590000);
+  }
+  assert.deepEqual(
+    (await db.prepare('SELECT url,status,starred FROM entries WHERE feed_id=4 ORDER BY id').all()).results,
+    [
+      { url: 'https://journal.example/story', status: 'read', starred: 1 },
+      { url: 'https://journal.example/new', status: 'unread', starred: 0 },
+    ],
+  );
+  response = '[0,99]';
+  await db.prepare("UPDATE feeds SET next_check_at='2000-01-01' WHERE id=4").run();
+  await assert.rejects(refresh(), /No article links/);
+  assert.equal(
+    await db.prepare('SELECT parsing_error_count FROM feeds WHERE id=4').first('parsing_error_count'),
+    1,
+  );
+  html = '<link type="application/feed+json" href="/feed.json">' + html;
+  assert.doesNotMatch(await discover(), /Preview with Workers AI/);
 });
 
 test('subscription discovery, feed creation, forced refresh, export and removal', async (t) => {

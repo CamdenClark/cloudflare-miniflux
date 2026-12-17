@@ -6,6 +6,7 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-12-01",
   "compatibility_flags": ["nodejs_compat"],
+  "ai": { "binding": "AI" },
   "d1_databases": [
     { "binding": "DB", "database_name": "miniflux", "database_id": "f8f3af81-e1fb-43d9-879b-19da8593c23b" }
   ],

@@ -9,6 +9,7 @@ export async function cleanup(
   const daysAgo = (days: number) => new Date(now - days * 86400000).toISOString();
   const statements = [
     db.prepare('DELETE FROM sessions WHERE expires_at<=?').bind(daysAgo(0)),
+    db.prepare("DELETE FROM webpage_previews WHERE expires<=unixepoch() AND day<>date('now')"),
     // A subscription can still be inserting its feed after saving the icon.
     db
       .prepare(

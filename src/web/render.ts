@@ -1,5 +1,39 @@
-import templates from './templates.json';
+import upstream from './templates.json';
 import catalogs from './translations.json';
+
+const templates = {
+  ...upstream,
+  webpage: `{{ define "title" }}Follow a webpage{{ end }}
+    {{ define "page_header" }}
+    <section class="page-header">
+      <h1>{{ if .articles }}Preview articles{{ else }}Follow a webpage{{ end }}</h1>
+      {{ template "feed_menu" dict "csrf" .csrf }}
+    </section>{{ end }}
+    {{ define "content" }}
+    <div class="panel">
+    <h3><a href="{{ .url }}" target="_blank" rel="noopener noreferrer">{{ .title }}</a></h3>
+    {{ if .articles }}
+      {{ range .articles }}<div class="item"><a href="{{ .url }}" target="_blank" rel="noopener noreferrer">{{ .title }}</a></div>{{ end }}
+      <p>These are sample articles. Workers AI will check for new ones every six hours.</p>
+    {{ else }}
+      <p>No RSS, Atom or JSON feed found at <bdi>{{ .url }}</bdi>.</p>
+      <p>A Cloudflare Workflow can check this page for new articles every six hours.</p>
+    {{ end }}
+    </div>
+    {{ if not .articles }}<p class="alert alert-info">Preview sends link titles and paths to Workers AI once. Recurring checks start only when you subscribe. Both use your AI quota.</p>{{ end }}
+    <form method="post" action="/webpage/{{ if .articles }}subscribe{{ else }}preview{{ end }}">
+      <input type="hidden" name="csrf" value="{{ .csrf }}">
+      <input type="hidden" name="token" value="{{ .token }}">
+      <label for="form-category">{{ t "form.feed.label.category" }}</label>
+      <select id="form-category" name="category_id">{{ range .categories }}
+        <option value="{{ .ID }}" {{ if eq $.category .ID }}selected{{ end }}>{{ .Title }}</option>
+      {{ end }}</select>
+      <div class="buttons">
+        <button type="submit" class="button button-primary" data-label-loading="{{ t "form.submit.loading" }}">{{ if .articles }}{{ t "action.subscribe" }}{{ else }}Preview with Workers AI{{ end }}</button>
+        {{ t "action.or" }} <a href="/subscribe">{{ t "action.cancel" }}</a>
+      </div>
+    </form>{{ end }}`.split('\n'),
+};
 
 export type Row = Record<string, any>;
 export const version = '2.3.6';

@@ -215,6 +215,16 @@ export async function subscriptions(c: Context, resource: string, key?: string, 
     fail('Invalid site URL.');
   validateRules(data);
   if (!fid) return json({ feed_id: await createFeed(env, uid, data) }, 201);
+  const page = await one(db, 'SELECT source FROM webpage_feeds WHERE feed_id=?', fid);
+  if (
+    page &&
+    ((data.feed_url != null && data.feed_url !== page.source) ||
+      data.crawler ||
+      data.cookie ||
+      data.username ||
+      data.password)
+  )
+    fail('Webpage feeds require the original public URL without credentials or crawling.');
   if (Object.keys(data).length) await update(db, 'feeds', data, 'user_id=? AND id=?', uid, fid).run();
   return json(required((await feedList(db, uid, 'f.id=?', fid))[0]), 201);
 }

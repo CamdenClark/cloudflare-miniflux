@@ -80,8 +80,8 @@ export async function readBytes(response: Response, limit: number) {
   return data;
 }
 
-export async function readText(response: Response) {
-  const bytes = await readBytes(response, 15 * 1024 * 1024);
+export async function readText(response: Response, limit = 15 * 1024 * 1024) {
+  const bytes = await readBytes(response, limit);
   if ((bytes[0] === 255 && bytes[1] === 254) || (bytes[0] === 60 && bytes[1] === 0))
     return new TextDecoder('utf-16le').decode(bytes);
   if ((bytes[0] === 254 && bytes[1] === 255) || (bytes[0] === 0 && bytes[1] === 60))
@@ -140,17 +140,21 @@ export async function siteIcon(env: Network, site: string) {
 }
 
 export async function discover(env: Network, input: string, options: Options = {}) {
+  return (await inspectSite(env, input, options)).found;
+}
+
+export async function inspectSite(env: Network, input: string, options: Options = {}) {
   const { url, response } = await request(env, input, options);
   const body = await readText(response);
   const type = detect(body);
-  if (type) return [{ url, title: url, type }];
+  if (type) return { found: [{ url, title: url, type }] };
   const doc = parseDocument(body);
   const base = absolute(selectOne<AnyNode, Element>('base[href]', doc)?.attribs.href, url) || url;
   const site = new URL(
     absolute(selectOne<AnyNode, Element>('link[rel="canonical" i]', doc)?.attribs.href, base) || url,
   );
   const found = specialFeeds(site);
-  if (found.length) return found;
+  if (found.length) return { found };
   for (const { attribs } of selectAll<AnyNode, Element>('link[type][href]', doc)) {
     const type = formats.get(attribs.type.split(';')[0].trim().toLowerCase());
     const href = absolute(attribs.href, base);
@@ -163,12 +167,13 @@ export async function discover(env: Network, input: string, options: Options = {
       continue;
     found.push({ url: href, title: attribs.title || href, type });
   }
-  if (found.length) return found;
+  if (found.length) return { found };
   const credentials = site.origin === new URL(input).origin ? options : {};
   for (const directory of new Set([site.origin + '/', new URL('./', site).href])) {
     for (const path of [
       'atom.xml',
       'feed.atom',
+      'feed.json',
       'feed.xml',
       'feed/',
       'index.rss',
@@ -186,5 +191,14 @@ export async function discover(env: Network, input: string, options: Options = {
       }
     }
   }
-  return found;
+  return { found, page: !found.length && isPage(response, body) ? { url, doc } : undefined };
+}
+
+export function isPage(response: Response, body: string) {
+  return (
+    response.ok &&
+    /^(text\/html|application\/xhtml\+xml)\b/i.test(response.headers.get('content-type') || '') &&
+    /<(?:html|body|main|article|a)\b/i.test(body) &&
+    new TextEncoder().encode(body).length <= 1024 * 1024
+  );
 }

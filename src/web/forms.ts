@@ -1,5 +1,7 @@
 import { digest, sessionToken, verifyPassword } from '../auth';
-import { request as fetchRemote, readText } from '../feeds/http';
+import { request as fetchRemote, inspectSite, readText } from '../feeds/http';
+import { subscribePage } from '../feeds/service';
+import { offerPage, previewPage, snapshot } from '../feeds/webpage';
 import type { Env, User } from '../types';
 import { redirect, type Call } from './index';
 import { feedModel, nav, type Page } from './reader';
@@ -165,6 +167,25 @@ export async function forms(request: Request, env: Env, user: User, page: Page, 
       { ...data, form: model(input) },
     );
   }
+  if (post && (path === '/webpage/preview' || path === '/webpage/subscribe')) {
+    const token = text('token'),
+      category = Number(text('category_id'));
+    const data = { menu: 'feeds', categories: await categories(), token, category };
+    try {
+      if (path === '/webpage/preview') {
+        const preview = await previewPage(env, user.id, token);
+        return page('webpage', { ...data, ...preview, articles: preview.articles.slice(0, 5) });
+      }
+      const id = await subscribePage(env, user.id, category, token);
+      return redirect(`/feed/${id}/entries`);
+    } catch (e) {
+      return error(
+        'add_subscription',
+        data,
+        e instanceof Error && !e.message.startsWith('D1_') ? e.message : 'Unable to follow this page.',
+      );
+    }
+  }
   if (feed?.[2] === (post ? 'update' : 'edit') || (post && ['/subscribe', '/subscriptions'].includes(path))) {
     const row = feed && (await rows('SELECT * FROM feeds WHERE user_id=? AND id=?', feed[1]))[0];
     if (feed && !row) return;
@@ -187,9 +208,29 @@ export async function forms(request: Request, env: Env, user: User, page: Page, 
     if (feed) return save(await call('/feeds/' + feed[1], 'PUT', input), '/feeds', 'edit_feed', data);
     input.feed_url = text('url');
     if (path === '/subscribe') {
-      const found = await call('/discover', 'POST', { ...input, url: input.feed_url });
-      if (!found.ok) return error('add_subscription', data, await message(found));
-      const choices = await found.json<Row[]>();
+      const result = await inspectSite(env, input.feed_url, input).catch(() => null);
+      if (!result) return error('add_subscription', data, 'Could not open this URL.');
+      const choices = result.found;
+      if (!choices.length) {
+        if (
+          !env.AI ||
+          !result.page ||
+          input.cookie ||
+          input.username ||
+          input.password ||
+          env.ALLOW_PRIVATE_NETWORKS === 'true'
+        )
+          return error('add_subscription', data, 'No feed found.');
+        const source = snapshot(result.page.url, result.page.doc);
+        const token = await offerPage(db, user.id, source);
+        return page('webpage', {
+          ...data,
+          title: source.title,
+          url: source.url,
+          token,
+          category: input.category_id,
+        });
+      }
       if (
         (input.cookie || input.username || input.password) &&
         choices.some((choice) => new URL(choice.url).origin !== new URL(input.feed_url).origin)

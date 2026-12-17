@@ -2,12 +2,13 @@ import type { Env, User } from '../types';
 import { blocked, cleanURL, fetchContent, processContent } from './content';
 import { request, readText, readBytes, safeURL, siteIcon, type Options } from './http';
 import { parseFeed, sha256, type Feed, type Entry } from './parser';
+import { confirmedPage, pageEntries, pollPage } from './webpage';
 
 export { discover, safeURL } from './http';
 export { sanitize, fetchContent } from './content';
 export { sha256 } from './parser';
 
-type ReaderEnv = Pick<Env, 'DB' | 'ALLOW_PRIVATE_NETWORKS'>;
+type ReaderEnv = Pick<Env, 'DB' | 'ALLOW_PRIVATE_NETWORKS' | 'AI'>;
 type Subscription = Options & { user_id: number; feed_url: string; id: number };
 
 function nextCheck(headers?: Headers, ttl = 0) {
@@ -206,10 +207,70 @@ export async function createFeed(env: ReaderEnv, userId: number, options: Option
   return result.results[0].id;
 }
 
+const nextPageCheck = () => new Date(Date.now() + 6 * 3600000).toISOString();
+
+export async function subscribePage(env: ReaderEnv, uid: number, category: number, token: string) {
+  const db = env.DB;
+  const page = await confirmedPage(db, uid, token);
+  if (!(await db.prepare('SELECT id FROM categories WHERE user_id=? AND id=?').bind(uid, category).first()))
+    throw new Error('Category not found.');
+  if (await db.prepare('SELECT id FROM feeds WHERE user_id=? AND feed_url=?').bind(uid, page.url).first())
+    throw new Error('Feed already exists.');
+  const feed = { user_id: uid, feed_url: page.url, id: 0 };
+  const entries = await prepareEntries(env, await pageEntries(page.articles), feed, false);
+  const [result] = await db.batch<{ id: number }>([
+    db
+      .prepare(
+        `INSERT INTO feeds(user_id,category_id,feed_url,site_url,title,next_check_at,ignore_entry_updates)
+      SELECT user_id,?,?,?,?,?,1 FROM webpage_previews WHERE user_id=? AND token=? AND expires>unixepoch()
+      AND (SELECT count(*) FROM webpage_feeds w JOIN feeds f ON f.id=w.feed_id WHERE f.user_id=?)<10 RETURNING id`,
+      )
+      .bind(category, page.url, page.url, page.title, nextPageCheck(), uid, token, uid),
+    db
+      .prepare('INSERT INTO webpage_feeds SELECT id,feed_url FROM feeds WHERE user_id=? AND feed_url=?')
+      .bind(uid, page.url),
+    ...writes(db, feed, entries),
+    db
+      .prepare("UPDATE webpage_previews SET snapshot='',selected=NULL,expires=0 WHERE user_id=? AND token=?")
+      .bind(uid, token),
+  ]);
+  if (!result.results.length) throw new Error('Preview expired or limit of 10 webpage feeds reached.');
+  return result.results[0].id;
+}
+
 export async function refreshFeed(env: ReaderEnv, feedId: number, force = false) {
-  const feed = await env.DB.prepare('SELECT * FROM feeds WHERE id=?').bind(feedId).first<Subscription>();
+  const feed = await env.DB.prepare(
+    'SELECT f.*,w.source FROM feeds f LEFT JOIN webpage_feeds w ON w.feed_id=f.id WHERE f.id=?',
+  )
+    .bind(feedId)
+    .first<Subscription & { source: string | null }>();
   if (!feed) throw new Error('Feed not found');
+  if (feed.source) {
+    // Claim the interval before network I/O, including for overlapping manual and Workflow refreshes.
+    const claim = await env.DB.prepare(
+      'UPDATE feeds SET next_check_at=? WHERE id=? AND disabled=0 AND next_check_at<=?',
+    )
+      .bind(nextPageCheck(), feedId, new Date().toISOString())
+      .run();
+    if (!claim.meta.changes) return;
+  }
   try {
+    if (feed.source) {
+      const articles = await pollPage(env.AI, feed.source);
+      const entries = await prepareEntries(
+        env,
+        await pageEntries(articles),
+        { ...feed, crawler: false, ignore_entry_updates: true },
+        false,
+      );
+      await env.DB.batch([
+        env.DB.prepare(
+          "UPDATE feeds SET checked_at=?,parsing_error_count=0,parsing_error_message='' WHERE id=?",
+        ).bind(new Date().toISOString(), feedId),
+        ...writes(env.DB, feed, entries),
+      ]);
+      return;
+    }
     const ignore = force || !!feed.ignore_http_cache;
     const { response, url } = await request(env, feed.feed_url, { ...feed, ignore_http_cache: ignore });
     const etag = response.headers.get('etag') || '',
@@ -254,7 +315,7 @@ export async function refreshFeed(env: ReaderEnv, feedId: number, force = false)
     )
       .bind(
         new Date().toISOString(),
-        nextCheck(),
+        feed.source ? nextPageCheck() : nextCheck(),
         error instanceof Error ? error.message : 'Unable to refresh feed',
         feedId,
         feed.feed_url,
