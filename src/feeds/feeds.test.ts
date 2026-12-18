@@ -8,7 +8,7 @@ import { createFeed, discover, fetchContent, refreshFeed, safeURL, sanitize, sch
 
 const base = 'https://example.org/feed';
 
-test('cron queues only due enabled feeds below the error limit', async (t) => {
+test('cron queues due enabled feeds even at the former failure cutoff', async (t) => {
   const DB = await testDB(t);
   await DB.prepare(`INSERT INTO users(username,password_hash) VALUES('reader','x')`).run();
   await DB.prepare(`INSERT INTO categories(user_id,title) VALUES(1,'News')`).run();
@@ -29,7 +29,7 @@ test('cron queues only due enabled feeds below the error limit', async (t) => {
       },
     },
   });
-  assert.deepEqual(queued, [1]);
+  assert.deepEqual(queued, [1, 3]);
 });
 
 test('Atom accepts whitespace before XML declaration, bare ampersands and prefixed nodes', async () => {
@@ -195,6 +195,7 @@ test('D1 refresh preserves reader state, replaces enclosures, respects tombstone
     if (url.endsWith('/favicon.ico'))
       return new Response('icon', { headers: { 'Content-Type': 'image/png' } });
     headers = init.headers;
+    if (version === -2) throw new DOMException('Timed out', 'TimeoutError');
     if (version === 0) return new Response(null, { status: 304 });
     if (version < 0) return new Response('not a feed');
     return new Response(
@@ -237,9 +238,18 @@ test('D1 refresh preserves reader state, replaces enclosures, respects tombstone
   version = -1;
   await assert.rejects(refreshFeed({ DB }, id), /detect/);
   assert.equal((await feed())?.parsing_error_count, 1);
+  version = -2;
+  for (const hours of [2, 4, 8, 16, 24, 24]) {
+    await assert.rejects(refreshFeed({ DB }, id), { name: 'TimeoutError' });
+    const row = (await feed())!;
+    const delay = Date.parse(String(row.next_check_at)) - Date.parse(String(row.checked_at));
+    assert.ok(Math.abs(delay - hours * 3600000) < 1000);
+  }
   version = 0;
   await refreshFeed({ DB }, id);
   assert.equal((await feed())?.parsing_error_count, 0);
+  assert.equal((await feed())?.parsing_error_message, '');
+  assert.ok(Date.parse(String((await feed())?.next_check_at)) <= Date.now() + 3600000);
   assert.equal((await feed())?.etag_header, '"v2"');
   await DB.prepare('UPDATE feeds SET ignore_entry_updates=1').run();
   version = 3;

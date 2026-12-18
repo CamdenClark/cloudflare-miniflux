@@ -48,6 +48,10 @@ test('login, subscribe, read and refresh through the scheduled Workflow', async 
         ALLOW_PRIVATE_NETWORKS: 'true',
       },
       d1Databases: ['DB'],
+      ratelimits: {
+        LOGIN_LIMIT: { namespace_id: '1', simple: { limit: 2, period: 60 } },
+        BASIC_LIMIT: { namespace_id: '2', simple: { limit: 3, period: 60 } },
+      },
       workflows: { REFRESH: { name: 'miniflux-refresh', className: 'RefreshWorkflow' } },
     }),
   );
@@ -63,6 +67,31 @@ test('login, subscribe, read and refresh through the scheduled Workflow', async 
   assert.equal(login.status, 303);
   const cookie = login.headers.get('set-cookie')!.split(';')[0];
   const headers = { cookie, origin };
+  await t.test('password limits span hosts and spare existing sessions and other IPs', async () => {
+    const ip = '192.0.2.1';
+    const attempt = (host: string, path: string, address = ip) =>
+      mf.dispatchFetch(host + path, {
+        method: 'POST',
+        headers: { origin: host, 'CF-Connecting-IP': address, 'content-type': 'application/x-www-form-urlencoded' },
+        body: 'username=reader&password=wrong&Email=reader&Passwd=wrong',
+        redirect: 'manual',
+      });
+    assert.equal((await attempt(origin, '/login')).status, 303);
+    assert.equal((await attempt(origin, '/accounts/ClientLogin')).status, 401);
+    const blocked = await attempt('https://other.example', '/login');
+    assert.equal(blocked.status, 429);
+    assert.equal(blocked.headers.get('Retry-After'), '60');
+    assert.equal(blocked.headers.get('Set-Cookie'), null);
+    assert.equal((await attempt(origin, '/login', '192.0.2.2')).status, 303);
+
+    const authorization = 'Basic ' + btoa(`${credentials.username}:${credentials.password}`);
+    const me = (extra: Record<string, string>) =>
+      mf.dispatchFetch(origin + '/v1/me', { headers: { 'CF-Connecting-IP': ip, ...extra } });
+    for (let i = 0; i < 3; i++) assert.equal((await me({ authorization })).status, 200);
+    assert.equal((await me({ authorization })).status, 429);
+    assert.equal((await me({ authorization, 'X-Auth-Token': 'invalid' })).status, 401);
+    assert.equal((await me({ cookie })).status, 200);
+  });
   const categories = await mf.dispatchFetch(origin + '/v1/categories', { headers });
   const [{ id: category_id }] = (await categories.json()) as { id: number }[];
   const body = JSON.stringify({ feed_url, category_id });
@@ -84,7 +113,11 @@ test('login, subscribe, read and refresh through the scheduled Workflow', async 
   assert.equal(await db.prepare('SELECT status FROM entries').first('status'), 'read');
 
   revision++;
-  await db.prepare("UPDATE feeds SET next_check_at='2020-01-01T00:00:00.000Z'").run();
+  await db.prepare(`UPDATE feeds SET next_check_at='2020-01-01T00:00:00.000Z',
+    parsing_error_count=3,parsing_error_message='Timed out'`).run();
+  const reader = async (path: string) => (await mf.dispatchFetch(origin + path, { headers })).text();
+  assert.match(await reader('/feeds'), /Stale feed/);
+  assert.match(await reader('/feed/1/entries'), /Stale feed/);
   const worker = await mf.getWorker();
   await worker.scheduled();
   for (let i = 0; i < 100; i++) {
@@ -92,6 +125,7 @@ test('login, subscribe, read and refresh through the scheduled Workflow', async 
     await setTimeout(100);
   }
   const entries = await mf.dispatchFetch(origin + '/v1/entries?status=unread', { headers });
+  assert.doesNotMatch(await reader('/feeds'), /Stale feed|Timed out/);
   const page = (await entries.json()) as { entries: { title: string }[] };
   assert.deepEqual(
     page.entries.map((e) => e.title),

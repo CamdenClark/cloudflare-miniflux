@@ -11,6 +11,7 @@ const columns = `e.id,e.title,e.url,e.comments_url,e.status,e.language,e.publish
 export function feedModel(row: Row) {
   return {
     ...model(row),
+    Stale: !row.disabled && row.parsing_error_count >= 3,
     Category: { ID: row.category_id, Title: row.category_title },
     Icon: { IconID: row.icon_id || 0, ExternalIconID: row.external_id },
   };

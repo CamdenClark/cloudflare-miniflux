@@ -1,5 +1,7 @@
 export interface Env {
   DB: D1Database;
+  LOGIN_LIMIT: RateLimit;
+  BASIC_LIMIT: RateLimit;
   AI?: Ai;
   REFRESH: Workflow<{ feedId: number }>;
   ADMIN_USERNAME?: string;

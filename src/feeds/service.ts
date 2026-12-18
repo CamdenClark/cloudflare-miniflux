@@ -243,7 +243,7 @@ export async function refreshFeed(env: ReaderEnv, feedId: number, force = false)
     'SELECT f.*,w.source FROM feeds f LEFT JOIN webpage_feeds w ON w.feed_id=f.id WHERE f.id=?',
   )
     .bind(feedId)
-    .first<Subscription & { source: string | null }>();
+    .first<Subscription & { source: string | null; parsing_error_count: number }>();
   if (!feed) throw new Error('Feed not found');
   if (feed.source) {
     // Claim the interval before network I/O, including for overlapping manual and Workflow refreshes.
@@ -310,12 +310,13 @@ export async function refreshFeed(env: ReaderEnv, feedId: number, force = false)
     );
     await env.DB.batch([update, ...writes(env.DB, feed, entries)]);
   } catch (error) {
+    const retryHours = Math.min(24, 2 ** feed.parsing_error_count);
     await env.DB.prepare(
       `UPDATE feeds SET checked_at=?,next_check_at=?,parsing_error_count=parsing_error_count+1,parsing_error_message=? WHERE id=? AND feed_url=?`,
     )
       .bind(
         new Date().toISOString(),
-        feed.source ? nextPageCheck() : nextCheck(),
+        feed.source ? nextPageCheck() : new Date(Date.now() + retryHours * 3600000).toISOString(),
         error instanceof Error ? error.message : 'Unable to refresh feed',
         feedId,
         feed.feed_url,
@@ -332,7 +333,7 @@ export async function scheduled(env: {
   };
 }) {
   const due = await env.DB.prepare(
-    `SELECT id,next_check_at FROM feeds WHERE disabled=0 AND parsing_error_count<3 AND next_check_at<=? ORDER BY next_check_at,id LIMIT 100`,
+    `SELECT id,next_check_at FROM feeds WHERE disabled=0 AND next_check_at<=? ORDER BY next_check_at,id LIMIT 100`,
   )
     .bind(new Date().toISOString())
     .all<{ id: number; next_check_at: string }>();

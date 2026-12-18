@@ -7,6 +7,10 @@
   "compatibility_date": "2026-12-01",
   "compatibility_flags": ["nodejs_compat"],
   "ai": { "binding": "AI" },
+  "ratelimits": [
+    { "name": "LOGIN_LIMIT", "namespace_id": "483201", "simple": { "limit": 10, "period": 60 } },
+    { "name": "BASIC_LIMIT", "namespace_id": "483202", "simple": { "limit": 120, "period": 60 } }
+  ],
   "d1_databases": [
     { "binding": "DB", "database_name": "miniflux", "database_id": "f8f3af81-e1fb-43d9-879b-19da8593c23b" }
   ],

@@ -22,6 +22,18 @@ function sameOrigin(request: Request, url: URL) {
   return request.headers.get('Sec-Fetch-Site') === 'same-origin';
 }
 
+async function limited(request: Request, limiter: RateLimit) {
+  const key = request.headers.get('CF-Connecting-IP') || 'unknown';
+  return !(await limiter.limit({ key })).success;
+}
+
+function tooManyAttempts() {
+  return Response.json(
+    { error_message: 'Too many login attempts. Try again in one minute.' },
+    { status: 429, headers: { 'Retry-After': '60' } },
+  );
+}
+
 async function route(request: Request, env: Env, ctx: ExecutionContext, url: URL): Promise<Response> {
   const path = url.pathname;
   if (path === '/liveness' || path === '/healthz') return new Response('OK');
@@ -33,6 +45,8 @@ async function route(request: Request, env: Env, ctx: ExecutionContext, url: URL
       return new Response('Database Connection Error', { status: 503 });
     }
   }
+  if (path === '/accounts/ClientLogin' && request.method === 'POST' && await limited(request, env.LOGIN_LIMIT))
+    return tooManyAttempts();
   if (
     path === '/accounts/ClientLogin' ||
     path.startsWith('/reader/') ||
@@ -51,6 +65,12 @@ async function route(request: Request, env: Env, ctx: ExecutionContext, url: URL
   }
   if (native) {
     if (request.method === 'OPTIONS') return new Response(null, { status: 204 });
+    // Basic clients send a password on every sync request. Explicit API keys take precedence.
+    if (
+      !request.headers.get('X-Auth-Token') &&
+      /^Basic /i.test(request.headers.get('Authorization') ?? '') &&
+      await limited(request, env.BASIC_LIMIT)
+    ) return tooManyAttempts();
     const user = await apiUser(request, env);
     if (!user)
       return Response.json(
@@ -74,7 +94,10 @@ async function route(request: Request, env: Env, ctx: ExecutionContext, url: URL
     }
     return api(request, env, ctx, user);
   }
-  if (path === '/login' && request.method === 'POST') return login(request, env);
+  if (path === '/login' && request.method === 'POST') {
+    if (await limited(request, env.LOGIN_LIMIT)) return tooManyAttempts();
+    return login(request, env);
+  }
   if (path === '/logout' && request.method === 'POST') return logout(request, env.DB);
   return web(request, env, ctx, await sessionUser(request, env.DB));
 }
